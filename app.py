@@ -1,27 +1,37 @@
 from flask import Flask, jsonify, request
+import os
 import redis
-import json
 
 app = Flask(__name__)
 
-# Conexión a Redis
-r = redis.Redis(
-    host="localhost",
-    port=6379,
-    decode_responses=True
-)
+# =========================
+# CONEXIÓN A REDIS (SEGURA)
+# =========================
+try:
+    r = redis.Redis(
+        host=os.getenv("REDIS_HOST", "localhost"),
+        port=int(os.getenv("REDIS_PORT", 6379)),
+        decode_responses=True
+    )
+    r.ping()  # prueba conexión
+except:
+    r = None
 
-# 👇 AQUÍ PEGAS EL BLOQUE DE DISPONIBILIDAD
-if r.zcard("availability:101") == 0:
-    r.zadd("availability:101", {
-        "2026-07-20": 20260720,
-        "2026-07-21": 20260721,
-        "2026-07-22": 20260722
+
+# =========================
+# HOME
+# =========================
+@app.route("/")
+def home():
+    return jsonify({
+        "proyecto": "Sistema de Reservas Hoteleras",
+        "motor": "Flask + Redis (opcional en cloud)"
     })
 
-# -----------------------
+
+# =========================
 # HABITACIONES
-# -----------------------
+# =========================
 @app.route("/habitaciones")
 def habitaciones():
     habitaciones = []
@@ -34,11 +44,16 @@ def habitaciones():
 
     return jsonify(habitaciones)
 
-# -----------------------
+
+# =========================
 # DISPONIBILIDAD
-# -----------------------
+# =========================
 @app.route("/disponibilidad/<habitacion>")
 def disponibilidad(habitacion):
+
+    if not r:
+        return jsonify({"error": "Redis no disponible"}), 500
+
     datos = r.zrange(f"availability:{habitacion}", 0, -1)
 
     return jsonify({
@@ -46,51 +61,15 @@ def disponibilidad(habitacion):
         "fechas": datos
     })
 
-# -----------------------
-# RESERVAR
-# -----------------------
-@app.route("/reservar/<habitacion>/<fecha>", methods=["POST"])
-def reservar(habitacion, fecha):
 
-    data = request.get_json(silent=True) or {}
-    usuario = data.get("usuario", "anonimo")
-
-    key = f"availability:{habitacion}"
-
-    fechas = r.zrange(key, 0, -1)
-
-    if fecha not in fechas:
-        return jsonify({"error": "Fecha no disponible"}), 400
-
-    # bloqueo
-    lock = r.set(f"lock:{habitacion}:{fecha}", "1", nx=True, ex=30)
-
-    if not lock:
-        return jsonify({"error": "Habitación ocupada"}), 409
-
-    # quitar disponibilidad
-    r.zrem(key, fecha)
-
-    # guardar reserva en JSON
-    reserva = {
-        "habitacion": habitacion,
-        "fecha": fecha,
-        "usuario": usuario,
-        "estado": "confirmada"
-    }
-
-    r.set(f"reserva:{habitacion}:{fecha}", json.dumps(reserva))
-
-    return jsonify({
-        "mensaje": "Reserva confirmada",
-        "datos": reserva
-    })
-
-# -----------------------
+# =========================
 # VER RESERVA
-# -----------------------
+# =========================
 @app.route("/reserva/<habitacion>/<fecha>", methods=["GET"])
 def ver_reserva(habitacion, fecha):
+
+    if not r:
+        return jsonify({"error": "Redis no disponible"}), 500
 
     data = r.get(f"reserva:{habitacion}:{fecha}")
 
@@ -100,11 +79,51 @@ def ver_reserva(habitacion, fecha):
         }), 404
 
     return jsonify({
-        "reserva": json.loads(data)
+        "reserva": data
     })
 
-# -----------------------
-# RUN APP
-# -----------------------
+
+# =========================
+# RESERVAR
+# =========================
+@app.route("/reservar/<habitacion>/<fecha>", methods=["POST"])
+def reservar(habitacion, fecha):
+
+    if not r:
+        return jsonify({"error": "Redis no disponible"}), 500
+
+    usuario = request.json.get("usuario", "anonimo") if request.is_json else "anonimo"
+
+    key = f"availability:{habitacion}"
+    fechas = r.zrange(key, 0, -1)
+
+    if fecha not in fechas:
+        return jsonify({"error": "Fecha no disponible"}), 400
+
+    lock = r.set(f"lock:{habitacion}:{fecha}", "1", nx=True, ex=30)
+
+    if not lock:
+        return jsonify({"error": "Habitación ocupada"}), 409
+
+    r.zrem(key, fecha)
+
+    reserva = {
+        "habitacion": habitacion,
+        "fecha": fecha,
+        "usuario": usuario,
+        "estado": "confirmada"
+    }
+
+    r.set(f"reserva:{habitacion}:{fecha}", str(reserva))
+
+    return jsonify({
+        "mensaje": "Reserva confirmada",
+        "datos": reserva
+    })
+
+
+# =========================
+# RUN (IMPORTANTE PARA RENDER)
+# =========================
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5000)))
